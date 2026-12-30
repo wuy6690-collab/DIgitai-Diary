@@ -337,7 +337,7 @@ window.homeWalk?.(avNative);
 /* ---------- router ---------- */
 const VIEWS=['home','desk','coffee','wall','profile','about'];
 function show(){const v=VIEWS.includes(location.hash.slice(1))?location.hash.slice(1):'home';QA('.view').forEach(e=>e.hidden=e.id!=='v-'+v);closeModals();document.body.dataset.view=v;fit();
- if(v==='desk')renderDesk();if(v==='coffee')renderCup();if(v==='wall')renderWall();if(v==='profile')renderProfile();}
+ if(v==='desk')renderDesk();if(v==='coffee')renderCup();if(v==='wall'){renderWall();db?.pull?.()}if(v==='profile')renderProfile();}
 addEventListener('hashchange',show);
 function closeModals(){QA('.modal').forEach(m=>m.hidden=true)}
 QA('.modal').forEach(m=>m.addEventListener('click',e=>{if(e.target===m||e.target.closest('.mclose'))m.hidden=true}));
@@ -486,6 +486,7 @@ function avSmall(){const c=document.createElement('canvas'),photo=S.prof.mode===
  if(photo){const im=byId('pPhoto');if(im.complete&&im.naturalWidth)g.drawImage(im,0,0,96,96);return c.toDataURL('image/jpeg',.82)}g.drawImage(pix,0,0);return c.toDataURL('image/png')}
 function profFields(){const t=k=>String(S.prof[k]||'').trim();return{nick:t('name'),where:t('where'),what:t('what'),line:t('line'),av:avSmall()}}
 async function post(kind){
+ if(db?.user&&!uid){try{uid=await db.user()}catch(e){toast(/anonymous/i.test(e.message+e.code)?'Posting is switched off on this wall for now.':'Could not reach the wall. Try again in a moment.');return}}
  if(!db||!uid){toast(wallState==='loading'?'The wall is still connecting. Try again in a moment.':'Posting is not available in this view. You can still save pictures.');return}
  if(kind==='desk'&&!S.desk.length){toast('Put something on your desk first.');return}
  if(kind==='cup'&&!/[^.]/.test(S.hours)){toast('Pour at least one hour first.');return}
@@ -500,7 +501,24 @@ function localDb(){const K='digital-diary-wall',rd=()=>{try{return JSON.parse(lo
  const emit=()=>{const d=rd();subs.forEach(f=>f({docs:Object.entries(d).map(([id,v])=>({id,data:()=>v}))}))};
  return{collection:()=>({onSnapshot:f=>{subs.push(f);setTimeout(emit,0)}}),doc:p=>{const id=p.split('/')[1];return{set:async v=>{const d=rd();d[id]=v;localStorage.setItem(K,JSON.stringify(d));emit()},delete:async()=>{const d=rd();delete d[id];localStorage.setItem(K,JSON.stringify(d));emit()}}}}}
 let localMode=false;
-async function connect(){if(!window.claude?.use){localMode=true;db=localDb();uid='me';db.collection('wall').onSnapshot(s=>{raw={};posts=[];s.docs.forEach(x=>{const v=x.data();raw[x.id]=v;const p=normalize(x.id,v);if(p)posts.push(p)});wallState='ok';if(document.body.dataset.view==='wall')renderWall()});return}
+const SB_URL='https://htqxlhetqrmqpuphnwgd.supabase.co',SB_KEY='sb_publishable_ZYNOm67bB79l6QRE_-B2Yw_oot1OC1U';
+function supaDb(){const SK='digital-diary-sb',subs=[];let sess=null;try{sess=JSON.parse(localStorage.getItem(SK))}catch{}
+ const keep=d=>{sess={access_token:d.access_token,refresh_token:d.refresh_token,expires_at:d.expires_at||Math.floor(Date.now()/1000)+(d.expires_in||3600),uid:d.user?.id||sess?.uid};try{localStorage.setItem(SK,JSON.stringify(sess))}catch{}};
+ async function auth(path,body){const r=await fetch(SB_URL+'/auth/v1/'+path,{method:'POST',headers:{apikey:SB_KEY,'Content-Type':'application/json'},body:JSON.stringify(body)});const d=await r.json().catch(()=>({}));if(!r.ok)throw Object.assign(new Error(d.msg||d.error_description||'auth'),{code:d.error_code||r.status});return d}
+ async function user(){if(sess?.access_token&&sess.expires_at*1000>Date.now()+60000)return sess.uid;
+  if(sess?.refresh_token){try{keep(await auth('token?grant_type=refresh_token',{refresh_token:sess.refresh_token}));return sess.uid}catch{}}
+  keep(await auth('signup',{}));return sess.uid}
+ const H=async(w)=>w?{apikey:SB_KEY,Authorization:'Bearer '+sess.access_token,'Content-Type':'application/json'}:{apikey:SB_KEY};
+ async function pull(){try{const r=await fetch(SB_URL+'/rest/v1/wall?select=id,data&order=updated_at.desc&limit=300',{headers:await H(false)});if(!r.ok)throw 0;const rows=await r.json();
+  subs.forEach(f=>f.ok({docs:rows.map(x=>({id:x.id,data:()=>x.data||{}}))}))}catch{subs.forEach(f=>f.err?.())}}
+ setInterval(()=>{if(document.body.dataset.view==='wall'&&!document.hidden)pull()},30000);
+ return{uid:sess?.uid||null,user,pull,
+  collection:()=>({onSnapshot:(ok,err)=>{subs.push({ok,err});pull()}}),
+  doc:p=>{const id=p.split('/')[1];return{
+   set:async v=>{await user();if(id!==sess.uid)throw new Error('not yours');const r=await fetch(SB_URL+'/rest/v1/wall?on_conflict=id',{method:'POST',headers:{...await H(true),Prefer:'resolution=merge-duplicates,return=minimal'},body:JSON.stringify({id,data:v,updated_at:new Date().toISOString()})});if(!r.ok)throw new Error('write '+r.status);await pull()},
+   delete:async()=>{await user();const r=await fetch(SB_URL+'/rest/v1/wall?id=eq.'+encodeURIComponent(id),{method:'DELETE',headers:await H(true)});if(!r.ok)throw new Error('delete '+r.status);await pull()}}}}}
+async function connect(){if(!window.claude?.use&&!SB_KEY.startsWith('__')){db=supaDb();uid=db.uid;const slow=setTimeout(()=>{if(wallState==='loading'){wallState='The wall is taking a while to load. Check your connection and reload.';if(document.body.dataset.view==='wall')renderWall()}},12000);db.collection('wall').onSnapshot(s=>{clearTimeout(slow);raw={};posts=[];s.docs.forEach(x=>{const v=x.data();raw[x.id]=v;const p=normalize(x.id,v);if(p)posts.push(p)});wallState='ok';if(document.body.dataset.view==='wall')renderWall()},()=>{clearTimeout(slow);if(wallState!=='ok'){wallState='The wall could not load right now. Your own desk and coffee still work.';if(document.body.dataset.view==='wall')renderWall()}});return}
+ if(!window.claude?.use){localMode=true;db=localDb();uid='me';db.collection('wall').onSnapshot(s=>{raw={};posts=[];s.docs.forEach(x=>{const v=x.data();raw[x.id]=v;const p=normalize(x.id,v);if(p)posts.push(p)});wallState='ok';if(document.body.dataset.view==='wall')renderWall()});return}
  claude.use('downloads').then(d=>dl=d,()=>{});
  const[d,u]=await Promise.all([claude.use('db'),claude.use('user')]).catch(()=>[]);db=d;uid=await u?.id?.()??null;boss=(await u?.canEdit?.())??false;
  if(!db){wallState='Sign in to Claude to see other people’s days.';renderWall();return}
